@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# PackReady local runtime artifacts
+.env
+data/
+outputs/
+traces/
+*.db
