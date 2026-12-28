@@ -1,0 +1,7 @@
+# Example Terraform variables (use a personal/sandbox project — never commit real prod values)
+project_id           = "my-sandbox-packready-project"
+region               = "us-central1"
+service_name         = "packready-concierge-agent"
+image_tag            = "v0.2.0"
+fast_model_name      = "gemini-2.5-flash"
+reasoning_model_name = "gemini-2.5-pro"

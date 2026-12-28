@@ -1,10 +1,12 @@
-"""Synthetic weather forecast tool for forest, sea, and city destinations."""
+"""Synthetic weather forecast tool validated with strict Pydantic input/output schemas."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from packready.models import WeatherSummary
+from pydantic import ValidationError
+
+from packready.models import DestinationType, SeasonType, WeatherQueryInput, WeatherSummary
 
 _SYNTHETIC_CLIMATE: dict[tuple[str, str], dict[str, Any]] = {
     ("forest", "spring"): {
@@ -107,39 +109,34 @@ _SYNTHETIC_CLIMATE: dict[tuple[str, str], dict[str, Any]] = {
 
 
 def get_weather_summary(
-    destination_type: str,
+    destination_type: DestinationType,
     location: str = "Synthetic Destination",
-    season: str = "summer",
+    season: SeasonType = "summer",
 ) -> dict[str, Any]:
     """Return a structured synthetic weather forecast for a booked trip.
 
     Args:
         destination_type: One of 'forest', 'sea', or 'city'.
-        location: Human-readable trip destination name (synthetic or general region).
+        location: Human-readable synthetic trip destination name.
         season: One of 'spring', 'summer', 'autumn', or 'winter'.
 
     Returns:
-        A dictionary containing temperature range, rain probability, UV index, wind level,
-        and a packing advisory, or an error object if inputs are invalid.
+        Dictionary with a validated WeatherSummary or actionable validation error.
     """
-    dest = destination_type.strip().lower()
-    seas = season.strip().lower()
-    if dest not in {"forest", "sea", "city"}:
-        return {
-            "status": "error",
-            "error": f"Unsupported destination_type '{destination_type}'. Must be one of: forest, sea, city.",
-        }
-    if seas not in {"spring", "summer", "autumn", "winter"}:
-        return {
-            "status": "error",
-            "error": f"Unsupported season '{season}'. Must be one of: spring, summer, autumn, winter.",
-        }
+    try:
+        query = WeatherQueryInput(
+            destination_type=str(destination_type).strip().lower(),  # type: ignore[arg-type]
+            location=location.strip() or "Synthetic Destination",
+            season=str(season).strip().lower(),  # type: ignore[arg-type]
+        )
+    except ValidationError as exc:
+        return {"status": "error", "error": f"Invalid weather query parameters: {exc.errors()}"}
 
-    climate = _SYNTHETIC_CLIMATE[(dest, seas)]
+    climate = _SYNTHETIC_CLIMATE[(query.destination_type, query.season)]
     summary = WeatherSummary(
-        destination_type=dest,  # type: ignore[arg-type]
-        location=location.strip() or "Synthetic Destination",
-        season=seas,  # type: ignore[arg-type]
+        destination_type=query.destination_type,
+        location=query.location,
+        season=query.season,
         **climate,
     )
     return {"status": "ok", "forecast": summary.model_dump()}

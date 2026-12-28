@@ -1,4 +1,4 @@
-"""OpenTelemetry tracing setup with local JSON file span export."""
+"""OpenTelemetry tracing setup with PII-scrubbed JSONL span export."""
 
 from __future__ import annotations
 
@@ -17,10 +17,11 @@ from opentelemetry.sdk.trace.export import (
 )
 
 from packready.config import get_settings
+from packready.observability.redaction import redact_data, redact_text
 
 
 class JsonFileSpanExporter(SpanExporter):
-    """Writes OpenTelemetry spans as newline-delimited JSON to a local trace file."""
+    """Writes PII-scrubbed OpenTelemetry spans as newline-delimited JSON."""
 
     def __init__(self, trace_file: Path) -> None:
         self.trace_file = trace_file
@@ -32,7 +33,7 @@ class JsonFileSpanExporter(SpanExporter):
                 for span in spans:
                     ctx = span.get_span_context()
                     record: dict[str, Any] = {
-                        "name": span.name,
+                        "name": redact_text(span.name),
                         "trace_id": format(ctx.trace_id, "032x") if ctx else "",
                         "span_id": format(ctx.span_id, "016x") if ctx else "",
                         "start_time_ns": span.start_time,
@@ -40,7 +41,7 @@ class JsonFileSpanExporter(SpanExporter):
                         "duration_ms": round(
                             ((span.end_time or 0) - (span.start_time or 0)) / 1_000_000, 3
                         ),
-                        "attributes": dict(span.attributes or {}),
+                        "attributes": redact_data(dict(span.attributes or {})),
                         "status": span.status.status_code.name,
                     }
                     fh.write(json.dumps(record, default=str) + "\n")
@@ -56,7 +57,7 @@ _TRACING_INITIALIZED = False
 
 
 def configure_tracing(trace_file: Path | None = None) -> trace.Tracer:
-    """Initialize OpenTelemetry tracing with a JSONL file exporter and return a tracer."""
+    """Initialize OpenTelemetry tracing with a PII-scrubbed JSONL file exporter."""
     global _TRACING_INITIALIZED
     settings = get_settings()
     target_file = trace_file or (settings.trace_dir / "packready_traces.jsonl")

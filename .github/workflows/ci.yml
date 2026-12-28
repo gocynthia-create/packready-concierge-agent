@@ -33,9 +33,30 @@ jobs:
       - name: Run synthetic scenario evaluations
         run: python -m evals.run_evals
 
+  terraform-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Check Terraform formatting
+        working-directory: infra/terraform
+        run: terraform fmt -check
+
+      - name: Initialize & Validate Terraform IaC (no cloud credentials required)
+        working-directory: infra/terraform
+        run: |
+          terraform init -backend=false
+          terraform validate
+
   docker-build:
     runs-on: ubuntu-latest
-    needs: lint-test-eval
+    needs: [lint-test-eval, terraform-validate]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

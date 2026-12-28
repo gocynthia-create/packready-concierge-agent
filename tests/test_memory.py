@@ -1,39 +1,49 @@
-"""Unit tests for SQLite persistent memory and short-term session context guard."""
+"""Unit tests for async SQLite memory, background persistence, PII scrubbing, and session guard."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from packready.memory.session_guard import SessionContextGuard
-from packready.memory.store import MemoryStore
+from packready.memory.store import AsyncMemoryStore
 
 
-def test_memory_store_preferences_and_trips(tmp_path: Path) -> None:
-    store = MemoryStore(tmp_path / "test_memory.db")
+@pytest.mark.asyncio
+async def test_async_memory_store_background_tasks_and_pii_scrubbing(tmp_path: Path) -> None:
+    store = AsyncMemoryStore(tmp_path / "test_memory.db")
 
-    store.set_preference("alice", "default_luggage", "carry_on")
-    store.set_preference("alice", "medical", "contact_lenses")
-    # Update existing preference
-    store.set_preference("alice", "default_luggage", "backpack")
+    # Schedule non-blocking background preference writes
+    store.schedule_set_preference("alice", "default_luggage", "carry_on")
+    store.schedule_set_preference("alice", "emergency_contact", "Call 555-123-4567 or bob@example.com")
+    await store.flush_background_tasks()
 
-    prefs = store.get_preferences("alice")
-    assert prefs == {"default_luggage": "backpack", "medical": "contact_lenses"}
+    prefs = await store.get_preferences("alice")
+    assert prefs["default_luggage"] == "carry_on"
+    assert "555-123-4567" not in prefs["emergency_contact"]
+    assert "bob@example.com" not in prefs["emergency_contact"]
+    assert "[REDACTED_PHONE]" in prefs["emergency_contact"]
+    assert "[REDACTED_EMAIL]" in prefs["emergency_contact"]
 
-    trip_id = store.record_trip(
+    # Schedule non-blocking background trip summary write
+    store.schedule_record_trip(
         user_id="alice",
         destination_type="forest",
         location="Pine Ridge Synthetic Park",
         days=3,
         luggage_type="backpack",
         key_items=["Headlamp", "Rain Jacket", "First-Aid Kit"],
-        notes="Rainy weekend",
+        notes="Rainy weekend; passport #AB1234567 kept dry",
     )
-    assert trip_id > 0
+    await store.flush_background_tasks()
 
-    history = store.get_past_trips("alice")
+    history = await store.get_past_trips("alice")
     assert len(history) == 1
     assert history[0]["destination_type"] == "forest"
     assert "Headlamp" in history[0]["key_items"]
+    assert "AB1234567" not in history[0]["notes"]
+    assert "[REDACTED_PASSPORT]" in history[0]["notes"]
 
 
 def test_session_context_guard_prunes_old_turns() -> None:

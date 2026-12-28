@@ -1,4 +1,4 @@
-"""Markdown checklist exporter tool."""
+"""Markdown checklist exporter tool with strict Pydantic input validation and PII scrubbing."""
 
 from __future__ import annotations
 
@@ -6,7 +6,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from packready.config import get_settings
+from packready.models import DestinationType, ExportChecklistInput
+from packready.observability.redaction import redact_text
 
 
 def _sanitize_filename(raw: str) -> str:
@@ -16,11 +20,11 @@ def _sanitize_filename(raw: str) -> str:
 
 def export_checklist_markdown(
     trip_title: str,
-    destination_type: str,
+    destination_type: DestinationType,
     markdown_content: str,
     output_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Export the verified packing checklist to a local Markdown file.
+    """Export the verified, PII-scrubbed packing checklist to a local Markdown file.
 
     Args:
         trip_title: Short title for the booked trip (e.g., 'autumn_forest_weekend').
@@ -31,14 +35,22 @@ def export_checklist_markdown(
     Returns:
         Dictionary with the saved file path and byte count.
     """
-    if not markdown_content.strip():
-        return {"status": "error", "error": "markdown_content must not be empty."}
+    try:
+        req = ExportChecklistInput(
+            trip_title=trip_title,
+            destination_type=str(destination_type).strip().lower(),  # type: ignore[arg-type]
+            markdown_content=markdown_content,
+            output_dir=output_dir,
+        )
+    except ValidationError as exc:
+        return {"status": "error", "error": f"Invalid export request: {exc.errors()}"}
 
-    target_dir = Path(output_dir) if output_dir else get_settings().output_dir
+    target_dir = Path(req.output_dir) if req.output_dir else get_settings().output_dir
     target_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"{_sanitize_filename(destination_type)}_{_sanitize_filename(trip_title)}.md"
+    filename = f"{_sanitize_filename(req.destination_type)}_{_sanitize_filename(req.trip_title)}.md"
     file_path = target_dir / filename
-    file_path.write_text(markdown_content.strip() + "\n", encoding="utf-8")
+    scrubbed_body = redact_text(req.markdown_content.strip()) + "\n"
+    file_path.write_text(scrubbed_body, encoding="utf-8")
 
     return {
         "status": "ok",

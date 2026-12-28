@@ -228,3 +228,9 @@ data/
 outputs/
 traces/
 *.db
+
+# Terraform local state and variables
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars

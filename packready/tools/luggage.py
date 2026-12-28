@@ -1,12 +1,19 @@
-"""Luggage weight verification tool for carry-on, checked, and backpack limits."""
+"""Luggage weight verification tool using strict Pydantic PackingItem input validation."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from packready.models import LuggageWeightReport
+from pydantic import ValidationError
 
-LUGGAGE_LIMITS_KG: dict[str, float] = {
+from packready.models import (
+    LuggageType,
+    LuggageWeightInput,
+    LuggageWeightReport,
+    PackingItem,
+)
+
+LUGGAGE_LIMITS_KG: dict[LuggageType, float] = {
     "backpack": 7.0,
     "carry_on": 10.0,
     "checked": 23.0,
@@ -14,65 +21,61 @@ LUGGAGE_LIMITS_KG: dict[str, float] = {
 
 
 def check_luggage_weight(
-    items: list[dict[str, Any]],
-    luggage_type: str = "carry_on",
+    items: list[PackingItem],
+    luggage_type: LuggageType = "carry_on",
 ) -> dict[str, Any]:
     """Calculate total estimated packing weight and check against luggage limits.
 
     Args:
-        items: List of item dicts, each containing 'name', 'quantity' (default 1),
-            and 'unit_weight_grams' (default 200).
+        items: Strict list of PackingItem objects (validated by Pydantic).
         luggage_type: One of 'backpack' (7 kg), 'carry_on' (10 kg), or 'checked' (23 kg).
 
     Returns:
         A LuggageWeightReport dictionary detailing total weight, limit compliance,
         heaviest items, and trimming guidance if over the limit.
     """
-    bag = luggage_type.strip().lower()
-    if bag not in LUGGAGE_LIMITS_KG:
-        return {
-            "status": "error",
-            "error": f"Unsupported luggage_type '{luggage_type}'. Must be one of: backpack, carry_on, checked.",
-        }
-    if not items:
-        return {"status": "error", "error": "items list must not be empty."}
+    try:
+        validated = LuggageWeightInput(
+            items=items,
+            luggage_type=str(luggage_type).strip().lower(),  # type: ignore[arg-type]
+        )
+    except ValidationError as exc:
+        return {"status": "error", "error": f"Invalid luggage weight input: {exc.errors()}"}
 
-    scored: list[dict[str, Any]] = []
+    scored: list[dict[str, object]] = []
     total_grams = 0
-    for item in items:
-        name = str(item.get("name", "Unnamed item"))
-        qty = max(1, int(item.get("quantity", 1)))
-        unit_g = max(1, int(item.get("unit_weight_grams", 200)))
-        item_total_g = qty * unit_g
+    for item in validated.items:
+        item_total_g = item.total_weight_grams
         total_grams += item_total_g
         scored.append(
             {
-                "name": name,
-                "quantity": qty,
+                "name": item.name,
+                "quantity": item.quantity,
                 "total_weight_grams": item_total_g,
-                "essential": bool(item.get("essential", True)),
+                "essential": item.essential,
             }
         )
 
     total_kg = round(total_grams / 1000.0, 2)
-    limit_kg = LUGGAGE_LIMITS_KG[bag]
+    limit_kg = LUGGAGE_LIMITS_KG[validated.luggage_type]
     is_over = total_kg > limit_kg
     overweight_by = round(max(0.0, total_kg - limit_kg), 2)
 
-    heaviest = sorted(scored, key=lambda x: x["total_weight_grams"], reverse=True)[:5]
+    heaviest = sorted(scored, key=lambda x: int(x["total_weight_grams"]), reverse=True)[:5]  # type: ignore[arg-type]
     if is_over:
         recommendation = (
-            f"Over {bag} limit ({limit_kg} kg) by {overweight_by} kg. "
+            f"Over {validated.luggage_type} limit ({limit_kg} kg) by {overweight_by} kg. "
             "Trim non-essential items, wear bulkiest footwear in transit, or reduce duplicate clothing."
         )
     else:
         headroom = round(limit_kg - total_kg, 2)
         recommendation = (
-            f"Within {bag} limit ({total_kg} kg / {limit_kg} kg) with {headroom} kg remaining."
+            f"Within {validated.luggage_type} limit ({total_kg} kg / {limit_kg} kg) "
+            f"with {headroom} kg remaining."
         )
 
     report = LuggageWeightReport(
-        luggage_type=bag,  # type: ignore[arg-type]
+        luggage_type=validated.luggage_type,
         total_weight_kg=total_kg,
         limit_kg=limit_kg,
         is_over_limit=is_over,

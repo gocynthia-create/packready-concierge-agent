@@ -1,6 +1,6 @@
-"""Memory package: persistent SQLite store and short-term session windowing."""
+"""Memory package: async SQLite store and short-term session windowing."""
 
 from packready.memory.session_guard import SessionContextGuard
-from packready.memory.store import MemoryStore
+from packready.memory.store import AsyncMemoryStore, MemoryStore
 
-__all__ = ["MemoryStore", "SessionContextGuard"]
+__all__ = ["AsyncMemoryStore", "MemoryStore", "SessionContextGuard"]

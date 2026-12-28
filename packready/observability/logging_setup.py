@@ -1,4 +1,4 @@
-"""Structured JSON logging for PackReady agent steps and tool calls."""
+"""Structured JSON logging with automatic PII redaction for PackReady."""
 
 from __future__ import annotations
 
@@ -8,22 +8,24 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
+from packready.observability.redaction import redact_data, redact_text
+
 
 class JsonFormatter(logging.Formatter):
-    """Formats log records as single-line JSON objects for log aggregation."""
+    """Formats log records as PII-scrubbed single-line JSON objects."""
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
             "timestamp": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_text(record.getMessage()),
         }
         event_data = getattr(record, "event_data", None)
         if isinstance(event_data, dict):
-            payload.update(event_data)
+            payload.update(redact_data(event_data))
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = redact_text(self.formatException(record.exc_info))
         return json.dumps(payload, default=str)
 
 
@@ -40,5 +42,5 @@ def configure_logging(level: str = "INFO") -> logging.Logger:
 
 
 def log_event(logger: logging.Logger, message: str, **fields: Any) -> None:
-    """Emit a structured JSON log event with arbitrary key-value metadata."""
-    logger.info(message, extra={"event_data": fields})
+    """Emit a PII-scrubbed structured JSON log event."""
+    logger.info(redact_text(message), extra={"event_data": redact_data(fields)})

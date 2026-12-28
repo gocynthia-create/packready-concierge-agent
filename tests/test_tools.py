@@ -1,9 +1,10 @@
-"""Unit tests for PackReady tools (weather, gear rules, luggage weight, exporter)."""
+"""Unit tests for PackReady tools with strict Pydantic input validation."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from packready.models import PackingItem
 from packready.tools.exporter import export_checklist_markdown
 from packready.tools.gear_rules import get_destination_essentials
 from packready.tools.luggage import check_luggage_weight
@@ -19,10 +20,10 @@ def test_weather_summary_valid_destinations() -> None:
 
 
 def test_weather_summary_rejects_invalid_inputs() -> None:
-    bad_dest = get_weather_summary("desert", season="summer")
+    bad_dest = get_weather_summary("desert", season="summer")  # type: ignore[arg-type]
     assert bad_dest["status"] == "error"
 
-    bad_season = get_weather_summary("forest", season="monsoon")
+    bad_season = get_weather_summary("forest", season="monsoon")  # type: ignore[arg-type]
     assert bad_season["status"] == "error"
 
 
@@ -59,10 +60,10 @@ def test_destination_essentials_sea_and_city() -> None:
     assert "Laptop + Charger" in city_names
 
 
-def test_luggage_weight_within_and_over_limit() -> None:
+def test_luggage_weight_strict_pydantic_validation() -> None:
     light_items = [
-        {"name": "Shirts", "quantity": 4, "unit_weight_grams": 180},
-        {"name": "Shoes", "quantity": 1, "unit_weight_grams": 750},
+        PackingItem(name="Shirts", category="clothing", quantity=4, unit_weight_grams=180),
+        PackingItem(name="Shoes", category="clothing", quantity=1, unit_weight_grams=750),
     ]
     ok_res = check_luggage_weight(light_items, luggage_type="carry_on")
     assert ok_res["status"] == "ok"
@@ -70,24 +71,31 @@ def test_luggage_weight_within_and_over_limit() -> None:
     assert ok_res["report"]["total_weight_kg"] == 1.47
 
     heavy_items = [
-        {"name": "Heavy Tent", "quantity": 1, "unit_weight_grams": 6500},
-        {"name": "Boots", "quantity": 1, "unit_weight_grams": 1200},
+        PackingItem(name="Heavy Tent", category="gear", quantity=1, unit_weight_grams=6500),
+        PackingItem(name="Boots", category="clothing", quantity=1, unit_weight_grams=1200),
     ]
     over_res = check_luggage_weight(heavy_items, luggage_type="backpack")
     assert over_res["status"] == "ok"
     assert over_res["report"]["is_over_limit"] is True
     assert over_res["report"]["overweight_by_kg"] == 0.7
 
+    # Rejects empty or malformed inputs via strict Pydantic schema
+    bad_res = check_luggage_weight([], luggage_type="carry_on")
+    assert bad_res["status"] == "error"
 
-def test_export_checklist_markdown(tmp_path: Path) -> None:
+
+def test_export_checklist_markdown_scrubs_pii(tmp_path: Path) -> None:
     res = export_checklist_markdown(
         trip_title="Autumn Cabin Trip!",
         destination_type="forest",
-        markdown_content="# Forest Checklist\n- [ ] Headlamp",
+        markdown_content="# Forest Checklist\nContact: alice@example.com\n- [ ] Headlamp",
         output_dir=str(tmp_path),
     )
     assert res["status"] == "ok"
     saved_path = Path(res["file_path"])
     assert saved_path.exists()
     assert saved_path.name == "forest_autumn_cabin_trip.md"
-    assert "Headlamp" in saved_path.read_text(encoding="utf-8")
+    content = saved_path.read_text(encoding="utf-8")
+    assert "Headlamp" in content
+    assert "alice@example.com" not in content
+    assert "[REDACTED_EMAIL]" in content

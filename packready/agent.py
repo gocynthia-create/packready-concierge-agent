@@ -1,22 +1,22 @@
-"""Google ADK multi-agent orchestration for PackReady Concierge Agent.
+"""Google ADK multi-agent orchestration with strategic model routing and HITL gates.
 
 Architecture:
     root_agent (SequentialAgent: PackReadyPipeline)
-      1. ContextResearchAgent (LlmAgent)
-         - Loads traveler preferences & past trips from SQLite memory
-         - Saves any newly stated traveler preferences
+      1. ContextResearchAgent (LlmAgent, tier='fast')
+         - Loads traveler preferences & past trips asynchronously from SQLite memory
+         - Schedules background persistence for newly stated traveler preferences
          - Fetches synthetic weather forecast & destination gear rules (forest | sea | city)
       2. PackingVerificationLoop (LoopAgent, max_iterations=2)
-         a. PackingDrafterAgent (LlmAgent)
+         a. PackingDrafterAgent (LlmAgent, tier='reasoning')
             - Builds or revises a categorized packing checklist with weights
-         b. PackingCriticAgent (LlmAgent)
-            - Runs check_luggage_weight() and audits weather/safety coverage
-            - Calls approve_checklist() to exit the loop once compliant, or returns
-              actionable revision feedback for the next iteration
-      3. FinalizerAgent (LlmAgent)
-         - Exports the verified checklist to Markdown
-         - Records the completed trip in SQLite long-term memory
-         - Presents the final checklist and pre-departure reminders to the traveler
+         b. PackingCriticAgent (LlmAgent, tier='reasoning')
+            - Runs check_luggage_weight() with strict PackingItem schemas
+            - Audits weather/safety/preference compliance
+            - Calls approve_checklist() to exit the loop once compliant
+      3. FinalizerAgent (LlmAgent, tier='fast')
+         - Checks Human-in-the-Loop (HITL) confirmation before exporting files or saving trip history
+         - Exports the verified, PII-scrubbed Markdown checklist
+         - Schedules non-blocking background trip persistence in SQLite
 """
 
 from __future__ import annotations
@@ -28,9 +28,11 @@ from packready.observability.callbacks import (
     after_tool_observability,
     before_tool_observability,
 )
+from packready.routing import ModelRouter
 from packready.tools import (
     approve_checklist,
     check_luggage_weight,
+    confirm_human_action,
     export_checklist_markdown,
     get_destination_essentials,
     get_traveler_profile,
@@ -40,16 +42,22 @@ from packready.tools import (
 )
 
 
-def build_packready_agent(model_name: str | None = None, max_loops: int | None = None) -> SequentialAgent:
-    """Construct the PackReady multi-agent ADK pipeline."""
+def build_packready_agent(
+    router: ModelRouter | None = None,
+    max_loops: int | None = None,
+) -> SequentialAgent:
+    """Construct the PackReady multi-agent ADK pipeline with strategic model routing."""
     settings = get_settings()
-    model = model_name or settings.model_name
+    model_router = router or ModelRouter.from_settings(settings)
     loops = max_loops if max_loops is not None else settings.max_revision_loops
+
+    fast_model = model_router.select_model("fast")
+    reasoning_model = model_router.select_model("reasoning")
 
     context_research_agent = LlmAgent(
         name="ContextResearchAgent",
-        model=model,
-        description="Loads traveler memory, saves new preferences, and gathers weather and destination rules.",
+        model=fast_model,
+        description="Loads async traveler memory, saves preferences, and gathers weather and destination rules.",
         instruction=(
             "You are the Context & Research specialist for PackReady, a trip packing concierge for "
             "already-booked trips in one of three environments: forest, sea, or city.\n"
@@ -77,14 +85,14 @@ def build_packready_agent(model_name: str | None = None, max_loops: int | None =
 
     packing_drafter_agent = LlmAgent(
         name="PackingDrafterAgent",
-        model=model,
+        model=reasoning_model,
         description="Drafts or revises a categorized packing checklist with per-item weight estimates.",
         instruction=(
             "You are the Packing Drafter for PackReady.\n"
             "Using the research brief below:\n{trip_research_brief}\n\n"
             "If prior critic feedback exists in the conversation, fix EVERY issue it raised "
             "(such as trimming non-essential heavy items to meet luggage weight limits or adding missing rain/safety gear).\n"
-            "Produce a clear, categorized packing list (Clothing, Gear, Safety, Toiletries, Tech, Documents) "
+            "Produce a clear, categorized packing list (clothing, gear, safety, toiletries, tech, documents) "
             "where every item includes: name, category, quantity, unit_weight_grams, essential (true/false), and brief reason."
         ),
         output_key="draft_checklist",
@@ -92,14 +100,14 @@ def build_packready_agent(model_name: str | None = None, max_loops: int | None =
 
     packing_critic_agent = LlmAgent(
         name="PackingCriticAgent",
-        model=model,
-        description="Verifies luggage weight limits and weather/safety coverage; approves or requests revisions.",
+        model=reasoning_model,
+        description="Audits luggage weight limits and weather/safety coverage; approves or requests revisions.",
         instruction=(
             "You are the Packing Quality & Safety Auditor for PackReady.\n"
             "Review the trip research brief:\n{trip_research_brief}\n\n"
             "Review the current draft checklist:\n{draft_checklist}\n\n"
             "Steps:\n"
-            "1. Call check_luggage_weight(items, luggage_type) with all items from the draft checklist.\n"
+            "1. Call check_luggage_weight(items, luggage_type) with all items formatted as PackingItem objects.\n"
             "2. Audit for destination and weather gaps:\n"
             "   - Forest: must include headlamp, insect/tick repellent, first-aid kit, offline map.\n"
             "   - Sea: must include reef-safe sunscreen, swimwear, dry bag.\n"
@@ -125,8 +133,8 @@ def build_packready_agent(model_name: str | None = None, max_loops: int | None =
 
     finalizer_agent = LlmAgent(
         name="FinalizerAgent",
-        model=model,
-        description="Exports the verified Markdown checklist, saves trip history, and presents the final plan.",
+        model=fast_model,
+        description="Respects HITL confirmation gates, exports Markdown checklist, and records trip history.",
         instruction=(
             "You are the PackReady Concierge presenting the verified packing plan to the traveler.\n"
             "Research brief:\n{trip_research_brief}\n\n"
@@ -135,11 +143,14 @@ def build_packready_agent(model_name: str | None = None, max_loops: int | None =
             "Steps:\n"
             "1. Format a clean Markdown checklist with checkboxes (`- [ ] Item (qty, weight)`), "
             "grouped by category, plus a Weather Advisory, Luggage Weight Summary, and Pre-Departure Reminders.\n"
-            "2. Call export_checklist_markdown(trip_title, destination_type, markdown_content).\n"
-            "3. Call record_completed_trip(user_id, destination_type, location, days, luggage_type, key_items, notes).\n"
-            "4. Return the complete Markdown checklist and mention the exported file path."
+            "2. Attempt to call export_checklist_markdown(trip_title, destination_type, markdown_content) "
+            "and record_completed_trip(user_id, destination_type, location, days, luggage_type, key_items, notes).\n"
+            "3. If either tool returns status='awaiting_human_confirmation', DO NOT fabricate success. "
+            "Present the full checklist to the traveler and explicitly ask for confirmation before exporting/saving "
+            "(once confirmed, confirm_human_action(approved=True) unlocks the write tools).\n"
+            "4. Otherwise return the complete Markdown checklist and the exported file path."
         ),
-        tools=[export_checklist_markdown, record_completed_trip],
+        tools=[confirm_human_action, export_checklist_markdown, record_completed_trip],
         before_tool_callback=before_tool_observability,
         after_tool_callback=after_tool_observability,
         output_key="final_checklist",
@@ -147,7 +158,7 @@ def build_packready_agent(model_name: str | None = None, max_loops: int | None =
 
     return SequentialAgent(
         name="PackReadyPipeline",
-        description="End-to-end trip packing concierge pipeline with memory, verification loop, and export.",
+        description="End-to-end trip packing concierge pipeline with strategic model routing, async memory, HITL gates, and OTel tracing.",
         sub_agents=[context_research_agent, verification_loop, finalizer_agent],
     )
 

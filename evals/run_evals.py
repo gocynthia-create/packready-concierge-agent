@@ -8,6 +8,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 
+from packready.models import DestinationType, LuggageType, PackingItem, SeasonType
 from packready.tools.gear_rules import get_destination_essentials
 from packready.tools.luggage import check_luggage_weight
 from packready.tools.weather import get_weather_summary
@@ -16,10 +17,10 @@ from packready.tools.weather import get_weather_summary
 @dataclass
 class EvalScenario:
     name: str
-    destination_type: str
-    season: str
+    destination_type: DestinationType
+    season: SeasonType
     days: int
-    luggage_type: str
+    luggage_type: LuggageType
     activities: list[str]
     required_keywords: list[str]
 
@@ -68,10 +69,10 @@ def run_evals() -> int:
             rain_probability_pct=forecast["rain_probability_pct"],
             temp_min_c=forecast["temp_min_c"],
         )
-        items = essentials["recommended_items"]
+        items = [PackingItem.model_validate(raw) for raw in essentials["recommended_items"]]
         weight = check_luggage_weight(items, luggage_type=scenario.luggage_type)["report"]
 
-        item_blob = " | ".join(i["name"] for i in items)
+        item_blob = " | ".join(i.name for i in items)
         missing = [kw for kw in scenario.required_keywords if kw.lower() not in item_blob.lower()]
         ok = (not missing) and (not weight["is_over_limit"])
 

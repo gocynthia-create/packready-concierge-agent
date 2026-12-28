@@ -1,30 +1,39 @@
-"""SQLite-backed long-term memory for traveler preferences and past trips."""
+"""Async SQLite-backed long-term memory with PII scrubbing and non-blocking background writes."""
 
 from __future__ import annotations
 
+import asyncio
 import json
-import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
 
-class MemoryStore:
-    """Persists traveler preferences and completed trip summaries across sessions."""
+from packready.observability.redaction import redact_data, redact_text
+
+
+class AsyncMemoryStore:
+    """Non-blocking SQLite store for traveler preferences and completed trips.
+
+    Uses `aiosqlite` for async I/O and supports scheduling writes as background
+    `asyncio.Task`s so UI/agent rendering is never blocked by disk operations.
+    All persisted strings are scrubbed through `redact_text` / `redact_data`
+    prior to storage.
+    """
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self._schema_ready = False
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
+    async def init_schema(self) -> None:
+        """Create SQLite tables asynchronously if not already initialized."""
+        if self._schema_ready:
+            return
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS user_preferences (
                     user_id TEXT NOT NULL,
@@ -46,12 +55,31 @@ class MemoryStore:
                 );
                 """
             )
+            await conn.commit()
+        self._schema_ready = True
 
-    def set_preference(self, user_id: str, key: str, value: str) -> dict[str, str]:
-        """Upsert a standing preference for a traveler (e.g., luggage=carry_on)."""
+    def _track_task(self, coro: Any) -> asyncio.Task[Any]:
+        """Schedule an async coroutine as a tracked background task."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    async def flush_background_tasks(self) -> None:
+        """Await all pending background persistence tasks (useful on shutdown or tests)."""
+        if self._background_tasks:
+            await asyncio.gather(*list(self._background_tasks), return_exceptions=False)
+
+    async def set_preference(self, user_id: str, key: str, value: str) -> dict[str, str]:
+        """Asynchronously upsert a PII-scrubbed traveler preference."""
+        await self.init_schema()
+        clean_user = redact_text(user_id.strip())
+        clean_key = redact_text(key.strip().lower())
+        clean_value = redact_text(value.strip())
         now = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
-            conn.execute(
+
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.execute(
                 """
                 INSERT INTO user_preferences (user_id, pref_key, pref_value, updated_at)
                 VALUES (?, ?, ?, ?)
@@ -59,20 +87,29 @@ class MemoryStore:
                     pref_value = excluded.pref_value,
                     updated_at = excluded.updated_at
                 """,
-                (user_id.strip(), key.strip().lower(), value.strip(), now),
+                (clean_user, clean_key, clean_value, now),
             )
-        return {"user_id": user_id, "key": key.strip().lower(), "value": value.strip()}
+            await conn.commit()
+        return {"user_id": clean_user, "key": clean_key, "value": clean_value}
 
-    def get_preferences(self, user_id: str) -> dict[str, str]:
-        """Return all standing preferences for a traveler."""
-        with self._connect() as conn:
-            rows = conn.execute(
+    def schedule_set_preference(self, user_id: str, key: str, value: str) -> asyncio.Task[dict[str, str]]:
+        """Schedule preference persistence in a non-blocking background task."""
+        return self._track_task(self.set_preference(user_id, key, value))
+
+    async def get_preferences(self, user_id: str) -> dict[str, str]:
+        """Asynchronously fetch all standing preferences for a traveler."""
+        await self.init_schema()
+        clean_user = redact_text(user_id.strip())
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            async with conn.execute(
                 "SELECT pref_key, pref_value FROM user_preferences WHERE user_id = ? ORDER BY pref_key",
-                (user_id.strip(),),
-            ).fetchall()
-        return {row["pref_key"]: row["pref_value"] for row in rows}
+                (clean_user,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return {str(row["pref_key"]): str(row["pref_value"]) for row in rows}
 
-    def record_trip(
+    async def record_trip(
         self,
         user_id: str,
         destination_type: str,
@@ -82,24 +119,57 @@ class MemoryStore:
         key_items: list[str],
         notes: str = "",
     ) -> int:
-        """Persist a completed trip packing summary for future recall."""
+        """Asynchronously persist a PII-scrubbed trip summary."""
+        await self.init_schema()
+        clean_user = redact_text(user_id.strip())
+        clean_location = redact_text(location.strip())
+        clean_items = redact_data(key_items)
+        clean_notes = redact_text(notes.strip())
         now = datetime.now(UTC).isoformat()
-        payload = json.dumps({"key_items": key_items, "notes": notes})
-        with self._connect() as conn:
-            cursor = conn.execute(
+        payload = json.dumps({"key_items": clean_items, "notes": clean_notes})
+
+        async with aiosqlite.connect(self.db_path) as conn:
+            cursor = await conn.execute(
                 """
                 INSERT INTO past_trips (
                     user_id, destination_type, location, days, luggage_type, summary_json, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (user_id.strip(), destination_type, location, days, luggage_type, payload, now),
+                (clean_user, destination_type, clean_location, days, luggage_type, payload, now),
             )
+            await conn.commit()
             return int(cursor.lastrowid or 0)
 
-    def get_past_trips(self, user_id: str, limit: int = 5) -> list[dict[str, Any]]:
-        """Retrieve the most recent past trips for a traveler."""
-        with self._connect() as conn:
-            rows = conn.execute(
+    def schedule_record_trip(
+        self,
+        user_id: str,
+        destination_type: str,
+        location: str,
+        days: int,
+        luggage_type: str,
+        key_items: list[str],
+        notes: str = "",
+    ) -> asyncio.Task[int]:
+        """Schedule trip summary persistence in a non-blocking background task."""
+        return self._track_task(
+            self.record_trip(
+                user_id=user_id,
+                destination_type=destination_type,
+                location=location,
+                days=days,
+                luggage_type=luggage_type,
+                key_items=key_items,
+                notes=notes,
+            )
+        )
+
+    async def get_past_trips(self, user_id: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Asynchronously retrieve recent past trips for a traveler."""
+        await self.init_schema()
+        clean_user = redact_text(user_id.strip())
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            async with conn.execute(
                 """
                 SELECT id, destination_type, location, days, luggage_type, summary_json, created_at
                 FROM past_trips
@@ -107,8 +177,9 @@ class MemoryStore:
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (user_id.strip(), limit),
-            ).fetchall()
+                (clean_user, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
 
         results: list[dict[str, Any]] = []
         for row in rows:
@@ -126,3 +197,7 @@ class MemoryStore:
                 }
             )
         return results
+
+
+# Backwards-compatible alias
+MemoryStore = AsyncMemoryStore
